@@ -326,6 +326,15 @@ export function makeInteriorLighting(schedule: ResolvedLighting, model: Apartmen
   return group
 }
 
+/** Refresh shadow maps owned by the current rig on its next draw. */
+export function invalidateCachedShadows(rig: T.Group) {
+  for (const light of rig.children) {
+    if ((light instanceof T.SpotLight || light instanceof T.PointLight || light instanceof T.DirectionalLight) &&
+        light.castShadow && !light.shadow.autoUpdate)
+      light.shadow.needsUpdate = true
+  }
+}
+
 function makeAreaLight(spec: LightSpec, gain = 1, minimumSide = .02) {
   const width = Math.max(minimumSide, spec.width ?? .04), height = Math.max(minimumSide, spec.height ?? .5)
   const light = new T.RectAreaLight(spec.color, spec.power * FAST_LIGHT_GAIN * gain / (Math.PI * width * height), width, height)

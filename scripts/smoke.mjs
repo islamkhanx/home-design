@@ -30,6 +30,17 @@ try {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } }),
     errors = []
   page.on('pageerror', (e) => errors.push(e.message))
+  const rooms = page.getByRole('navigation', { name: 'Помещения' })
+  async function selectRoom(name, walking) {
+    // Room buttons switch the scene in place. Wait for the selected room and
+    // its controls instead of Playwright's navigation barrier after a click.
+    await rooms.getByRole('button', { name, exact: true }).click({ noWaitAfter: true })
+    await rooms.getByRole('button', { name, exact: true, pressed: true }).waitFor()
+    await page.waitForFunction(expected => {
+      const api = window.__HOME_DESIGN__
+      return api?.ready && api.viewState().walking === expected
+    }, walking, { timeout: 60000 })
+  }
   await page.goto('http://127.0.0.1:' + server.httpServer.address().port + '/?export=1')
   await page.waitForFunction(() => window.__HOME_DESIGN__?.ready, null, { timeout: 60000 })
   assert.equal(
@@ -47,8 +58,7 @@ try {
       .innerText()
       .then((text) => text.includes('Интерьер сгенерирован автоматически')),
   )
-  await page.getByRole('button', { name: 'Санузел', exact: true }).click()
-  await page.waitForFunction(()=>window.__HOME_DESIGN__.viewState().walking)
+  await selectRoom('Санузел', true)
   const eyeBefore=await page.evaluate(()=>window.__HOME_DESIGN__.viewState().camera.position)
   await page.locator('canvas').first().focus()
   await page.keyboard.down('w')
@@ -62,7 +72,7 @@ try {
   assert.equal(eyeAfter[1],eyeBefore[1],'Walking must stay at eye height')
   await page.getByRole('button',{name:'Вернуть исходный ракурс'}).click()
   const sourceBefore = await page.evaluate(() => JSON.stringify(window.__HOME_DESIGN__.model))
-  await page.getByRole('button', { name: 'Гостиная', exact: true }).click()
+  await selectRoom('Гостиная', true)
   const canvas = page.locator('canvas').first()
   await canvas.focus()
   await page.keyboard.press('ArrowRight')
@@ -82,7 +92,7 @@ try {
   await page.getByRole('note').getByText('Интерьер сгенерирован автоматически').waitFor()
   assert.deepEqual(await page.evaluate(() => window.__HOME_DESIGN__.viewState().camera), cameraBeforeStudy,
     'Switching back restores the design at the same camera')
-  await page.getByRole('button', { name: 'Санузел', exact: true }).click()
+  await selectRoom('Санузел', true)
   for (const [label, type] of [
     ['План', 'orthographic'],
     ['Внутри', 'perspective'],
@@ -107,11 +117,7 @@ try {
     'View controls must not change the design',
   )
   for (const room of ['Спальня', 'Гостиная', 'Кухня-ниша', 'Коридор', 'Лоджия', 'Вся квартира']) {
-    await page.getByRole('button', { name: room, exact: true }).click()
-    assert.equal(
-      await page.getByRole('button', { name: room, exact: true }).getAttribute('aria-pressed'),
-      'true',
-    )
+    await selectRoom(room, room !== 'Вся квартира')
     await page.screenshot({ path: path.join(out, room + '.png') })
   }
   const payload = await page.evaluate(() => window.__HOME_DESIGN__.export()),

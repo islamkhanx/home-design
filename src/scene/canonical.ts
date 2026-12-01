@@ -1,36 +1,9 @@
 import * as T from 'three'
 import type { Object3D } from 'three/src/core/Object3D.js'
 import type { Apartment } from '../domain/schema.ts'
-import { parseApartment } from '../domain/schema.ts'
-import { createEntity } from './components.ts'
-import { buildMaterials, applyMetricUVs } from './materials.ts'
 import { roomElectricalPoints } from '../domain/electrical.ts'
+export { buildCanonical, canonicalEntities } from './build-canonical.ts'
 export type ViewMode = 'dollhouse' | 'plan' | 'interior' | 'free' | 'ceiling' | 'electrical'
-export async function buildCanonical(input: Apartment): Promise<T.Group> {
-  const a = parseApartment(input),
-    materials = await buildMaterials(a.materials),
-    root = new T.Group()
-  root.name = 'canonical-apartment'
-  root.userData = {
-    schemaVersion: 1,
-    revision: a.revision,
-    units: 'm',
-    sourceUnits: 'mm',
-    interiorCameras: Object.fromEntries(
-      a.rooms.filter((r) => r.interiorCamera).map((r) => [r.id, r.interiorCamera]),
-    ),
-  }
-  for (const e of a.objects) {
-    if (['DimensionLine', 'RoomLabel'].includes(e.kind)) continue
-    const scopedMaterials = e.materialOverrides ? new Map(materials) : materials
-    for (const [from, to] of Object.entries(e.materialOverrides ?? {}))
-      scopedMaterials.set(from, materials.get(to)!)
-    root.add(createEntity(e, a, scopedMaterials))
-  }
-  root.updateMatrixWorld(true)
-  applyMetricUVs(root)
-  return root
-}
 export function applyVisibility(
   root: T.Group,
   a: Apartment,
@@ -46,8 +19,9 @@ export function applyVisibility(
     electrical
       .map((e) => e.electrical!.wallId),
   )
+  const byId = new Map(a.objects.map(entity => [entity.id, entity]))
   for (const g of root.children) {
-    const e = a.objects.find((o) => o.id === g.userData.entityId)!
+    const e = byId.get(g.userData.entityId)!
     // Interior cameras look through real openings into adjacent spaces. Filtering
     // those spaces by room leaves missing walls, floors and reflections.
     const inRoom =
@@ -70,25 +44,33 @@ export function applyVisibility(
   // Wall-mounted details must never remain suspended after a wall is hidden.
   const visible = new Set(root.children.filter((g) => g.visible).map((g) => g.userData.entityId))
   for (const g of root.children) {
-    const e = a.objects.find((o) => o.id === g.userData.entityId)!
+    const e = byId.get(g.userData.entityId)!
     const wallId = e.electrical?.wallId ?? e.attach?.wallId
     if (wallId && !visible.has(wallId)) g.visible = false
   }
 }
+// A compiled preset can retain inactive paints and base finishes for the next paint switch.
+const retainedMaterials = new WeakMap<Object3D, Iterable<T.Material>>()
+export function retainSceneMaterials(root: Object3D, materials: Iterable<T.Material>) {
+  retainedMaterials.set(root, materials)
+}
 export function disposeTree(root: Object3D) {
   const geometries = new Set<T.BufferGeometry>(),
-    materials = new Set<T.Material>(),
+    materials = new Set<T.Material>(retainedMaterials.get(root)),
     textures = new Set<T.Texture>()
   root.traverse((o) => {
     const m = o as T.Mesh
     if (m.geometry) geometries.add(m.geometry)
     for (const mat of Array.isArray(m.material) ? m.material : m.material ? [m.material] : []) {
       materials.add(mat)
-      for (const v of Object.values(mat)) if (v instanceof T.Texture) textures.add(v)
     }
   })
   geometries.forEach((g) => g.dispose())
-  materials.forEach((m) => m.dispose())
+  retainedMaterials.delete(root)
+  materials.forEach((m) => {
+    for (const v of Object.values(m)) if (v instanceof T.Texture) textures.add(v)
+    m.dispose()
+  })
   textures.forEach((t) => t.dispose())
 }
 export function geometryManifest(root: Object3D) {

@@ -1,5 +1,5 @@
 import * as T from 'three'
-import type { ViewMode } from './canonical.ts'
+import type { geometryManifest, ViewMode } from './canonical.ts'
 import type { Apartment } from '../domain/schema.ts'
 import { pointInPolygon } from '../domain/math.ts'
 import type { V2 } from '../domain/math.ts'
@@ -18,10 +18,25 @@ export function roomSelectionView(mode: ViewMode, room: string): ViewMode {
   if (['plan', 'electrical', 'ceiling'].includes(mode)) return mode
   return room === 'all' ? 'dollhouse' : 'interior'
 }
-export function presets(root: T.Group, interiorRoom?: string): Record<ViewMode, CameraSpec> {
-  const b = new T.Box3()
-  for (const child of root.children) if (child.visible) b.expandByObject(child)
-  if (b.isEmpty()) b.set(new T.Vector3(0, 0, 0), new T.Vector3(3, 2.7, 4))
+export function visibleBounds(root: T.Group, parts?: ReturnType<typeof geometryManifest>) {
+  const bounds = new T.Box3()
+  if (parts) {
+    const visible = new Set(root.children.filter(child => child.visible).map(child => child.userData.entityId))
+    const corner = new T.Vector3()
+    for (const part of parts) {
+      if (!visible.has(part.entityId)) continue
+      bounds.expandByPoint(corner.fromArray(part.min))
+      bounds.expandByPoint(corner.fromArray(part.max))
+    }
+  } else {
+    for (const child of root.children) if (child.visible) bounds.expandByObject(child)
+  }
+  return bounds
+}
+export function presets(root: T.Group, interiorRoom?: string, bounds = visibleBounds(root)): Record<ViewMode, CameraSpec> {
+  const b = bounds.isEmpty()
+    ? new T.Box3(new T.Vector3(0, 0, 0), new T.Vector3(3, 2.7, 4))
+    : bounds
   const c = b.getCenter(new T.Vector3()),
     s = b.getSize(new T.Vector3()),
     span = Math.max(s.x, s.z, 2) * 1.4
@@ -154,11 +169,10 @@ export function snapshotCamera(camera: T.Camera): CameraSpec {
 }
 
 /** Fit the projected bounds, including narrow mobile viewports, without changing scene scale. */
-export function fitOrthographic(spec: CameraSpec, root: T.Group, aspect: number): CameraSpec {
+export function fitOrthographic(spec: CameraSpec, root: T.Group, aspect: number, viewBounds?: T.Box3): CameraSpec {
   if (spec.type !== 'orthographic') return spec
   const camera = makeCamera(spec, aspect),
-    bounds = new T.Box3()
-  for (const child of root.children) if (child.visible) bounds.expandByObject(child)
+    bounds = viewBounds ?? visibleBounds(root)
   if (bounds.isEmpty()) return spec
   const point = new T.Vector3()
   let extent = 0

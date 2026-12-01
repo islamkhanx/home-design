@@ -46,7 +46,36 @@ function inside(p: number[], polygon: number[][]) {
   }
   return yes
 }
-export function walkingSpace(a: Apartment, root: T.Group) {
+
+type PartBounds = ReturnType<typeof geometryManifest>[number]
+type Slab = { x: number; z: number; min: number; max: number }
+
+// A swung leaf can span a large axis-aligned rectangle. Project its oriented
+// box onto the ground to keep both spaces beside a partly open door walkable.
+function updateMovingBounds(mesh: T.Mesh, bounds: PartBounds, slabs: Slab[]) {
+  mesh.updateWorldMatrix(true, false)
+  if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox()
+  const local = mesh.geometry.boundingBox!
+  const world = local.clone().applyMatrix4(mesh.matrixWorld)
+  world.min.toArray(bounds.min)
+  world.max.toArray(bounds.max)
+  const center = world.getCenter(new T.Vector3())
+  const half = local.getSize(new T.Vector3()).multiplyScalar(.5)
+  const matrix = mesh.matrixWorld.elements
+  slabs.length = 0
+  for (const offset of [0, 4, 8]) {
+    const x = -matrix[offset + 2], z = matrix[offset]
+    if (Math.abs(x) < 1e-8 || Math.abs(z) < 1e-8) continue // Covered by the world bounds.
+    const radius = half.x * Math.abs(x * matrix[0] + z * matrix[2])
+      + half.y * Math.abs(x * matrix[4] + z * matrix[6])
+      + half.z * Math.abs(x * matrix[8] + z * matrix[10])
+      + CLEARANCE * (Math.abs(x) + Math.abs(z))
+    const middle = center.x * x + center.z * z
+    slabs.push({ x, z, min: middle - radius, max: middle + radius })
+  }
+}
+
+export function walkingSpace(a: Apartment, root: T.Group, bounds = geometryManifest(root)) {
   const polygons = a.rooms
     .filter((r) => r.polygon)
     .map((r) => r.polygon!.map((p) => p.map((n) => n / 1000)))
@@ -76,13 +105,56 @@ export function walkingSpace(a: Apartment, root: T.Group) {
   const passableKinds = new Set([
     'Floor', 'Ceiling', 'Spotlight', 'TrackLight', 'Pendant', 'LEDStrip', 'Socket', 'Switch',
   ])
-  const obstacles = geometryManifest(root).filter((b) => {
+  const atWalkingHeight = (b: PartBounds) => b.max[1] > .12 && b.min[1] < EYE_HEIGHT + .15
+  const physicalParts = bounds.filter((b) => {
     const entity = entities.get(b.entityId)
-    return entity?.visible !== false &&
-      !passableKinds.has(entity?.kind ?? '') &&
-      b.max[1] > 0.12 &&
-      b.min[1] < EYE_HEIGHT + 0.15
+    return entity?.visible !== false && !passableKinds.has(entity?.kind ?? '')
   })
+  const obstacles = physicalParts.filter(atWalkingHeight)
+  const slabs = new Map<PartBounds, Slab[]>()
+  type MovingPart = { mesh: T.Mesh; bounds: PartBounds; slabs: Slab[] }
+  let movingParts: Map<string, MovingPart[]> | undefined
+  function refreshMovables(changedIds?: Iterable<string>) {
+    if (!movingParts) {
+      movingParts = new Map()
+      const original = new Map(physicalParts.map(b => [b.id, b]))
+      const byMesh = new Map<T.Mesh, MovingPart>()
+      root.traverse(group => {
+        const id = group.userData.opening?.id
+        if (!id) return
+        const parts: MovingPart[] = []
+        group.traverse(mesh => {
+          if (!(mesh instanceof T.Mesh)) return
+          const from = original.get(mesh.userData.partId)
+          if (!from) return
+          const nested = byMesh.get(mesh)
+          if (nested) {
+            parts.push(nested)
+            return
+          }
+          // Compiled bounds may be reused by subsequent scene instances.
+          const copy = { ...from, min: [...from.min], max: [...from.max] }
+          const i = obstacles.indexOf(from)
+          if (i !== -1) obstacles[i] = copy
+          const axes: Slab[] = []
+          const part = { mesh, bounds: copy, slabs: axes }
+          parts.push(part)
+          byMesh.set(mesh, part)
+          slabs.set(copy, axes)
+        })
+        movingParts!.set(id, parts)
+      })
+    }
+    for (const id of changedIds ?? movingParts.keys()) {
+      for (const part of movingParts.get(id) ?? []) {
+        const wasBlocking = atWalkingHeight(part.bounds)
+        updateMovingBounds(part.mesh, part.bounds, part.slabs)
+        const blocking = atWalkingHeight(part.bounds)
+        if (blocking && !wasBlocking) obstacles.push(part.bounds)
+        else if (!blocking && wasBlocking) obstacles.splice(obstacles.indexOf(part.bounds), 1)
+      }
+    }
+  }
   function supported(p: number[]) {
     return (
       polygons.some((poly) => inside(p, poly)) ||
@@ -102,7 +174,11 @@ export function walkingSpace(a: Apartment, root: T.Group) {
         p[0] > b.min[0] - CLEARANCE &&
         p[0] < b.max[0] + CLEARANCE &&
         p[1] > b.min[2] - CLEARANCE &&
-        p[1] < b.max[2] + CLEARANCE,
+        p[1] < b.max[2] + CLEARANCE &&
+        (slabs.get(b)?.every(s => {
+          const d = p[0] * s.x + p[1] * s.z
+          return d > s.min && d < s.max
+        }) ?? true),
     )
   }
   function segment(a: number[], b: number[]) {
@@ -110,5 +186,5 @@ export function walkingSpace(a: Apartment, root: T.Group) {
     for (let i = 0; i <= count; i++) if (!free(mix(a, b, i / count))) return false
     return true
   }
-  return { free, segment, obstacles, polygons }
+  return { free, segment, obstacles, polygons, refreshMovables }
 }

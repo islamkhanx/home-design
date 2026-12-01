@@ -3,9 +3,16 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { basinGeometry, dropInSinkGeometry } from './basin.ts'
 import { wallCellGeometry } from './wall-geometry.ts'
 import { fixtureColor, fixtureOptics } from './fixture-optics.ts'
+import { doorLabel, openDoorAngle } from './door-hinge.ts'
+import { homeReviewProfile } from '../review/home-profile.ts'
+import type { OpeningSpec } from './openings.ts'
 import type { Object3D } from 'three/src/core/Object3D.js'
 import { mm, deg, wallCells } from '../domain/math.ts'
 import type { Entity, Apartment } from '../domain/schema.ts'
+
+const cabinetHinges = new Map((homeReviewProfile.motions ?? []).flatMap(plan =>
+  plan.kind === 'cabinet' ? [[plan.entityId, plan.hinges] as const] : [],
+))
 
 /** One factory registry for FAST and GLB; Blender never reconstructs these shapes. */
 export function createEntity(
@@ -91,6 +98,22 @@ export function createEntity(
     cabinetFace = e.params?.cabinetFace,
     lightForm = e.params?.lightForm
   const optics = fixtureOptics(e)
+  function opening(
+    key: string, label: string, kind: OpeningSpec['kind'], axis: OpeningSpec['axis'],
+    amount: number, pivot: [number, number, number], parts: Object3D[],
+  ) {
+    const group = new T.Group()
+    group.name = e.id + ':' + key
+    group.userData.opening = { id: group.name, label, kind, axis, amount } satisfies OpeningSpec
+    group.position.set(...pivot)
+    g.add(group)
+    for (const part of parts) {
+      // Meshes are authored in the entity frame. Preserve their exact closed pose.
+      part.position.sub(group.position)
+      group.add(part)
+    }
+    return group
+  }
   /** Upholstery radii belong to the canonical mesh, including the Blender export. */
   function cushion(
     W: number,
@@ -305,7 +328,8 @@ export function createEntity(
     const levels = [base,...splits,body],
       rows = levels.slice(0,-1).flatMap((bottom,i)=>subtract(bottom,levels[i+1],true))
     if (fixture === 'blindCorner') panel(w-gap*2,body-base-gap*2,t,0,(body+base)/2,d/2-t/2)
-    for (const [lo,hi] of fixture === 'blindCorner' ? [] : rows) {
+    for (const [row, [lo,hi]] of rows.entries()) {
+      if (fixture === 'blindCorner') break
       const bottom=lo+gap, top=hi-gap
       if (sliding) {
         const trackH=Math.min(0.01,(top-bottom)/10)
@@ -318,8 +342,26 @@ export function createEntity(
           x=n===1 ? 0 : -w/2+(panelWidth+gap*2)/2+i*(w-panelWidth-gap*2)/(n-1),
           track=sliding ? (i%2)*(t+0.006) : 0,
           inset=sliding ? 0.012 : 0
+        const firstPart = g.children.length
         if (cabinetFace || (style && !sliding)) cabinetFront(panelWidth, top-bottom-inset*2, x, (bottom+top)/2, t, d/2-track)
         else panel(panelWidth,top-bottom-inset*2,t,x,(bottom+top)/2,d/2-t/2-track)
+        // A strip no taller than the shelf it covers is a fixed rail (e.g. above the washer).
+        if (top-bottom <= t) continue
+        const key = `front-${row + 1}-${i + 1}`
+        const leaf = n === 2 ? (i === 0 ? 'левая створка' : 'правая створка') : `створка ${i + 1}`
+        const label = `${e.name} · ${leaf}${rows.length > 1 ? ', ряд ' + (row + 1) : ''}`
+        const parts = g.children.slice(firstPart)
+        if (sliding) {
+          if (n > 1) {
+            const travel = (w - panelWidth - gap * 2) / (n - 1)
+            opening(key, label, 'translation', 'x', (i % 2 || i === n - 1) ? -travel : travel, [0, 0, 0], parts)
+          }
+        } else {
+          const hinge = (a.id === homeReviewProfile.apartmentId ? cabinetHinges.get(e.id) : undefined)?.[row * n + i] ?? (i % 2 ? 'max' : 'min')
+          const sign = hinge === 'min' ? -1 : 1
+          opening(key, label, 'rotation', 'y', sign * Math.PI / 2,
+            [x + sign * panelWidth / 2, 0, d / 2], parts)
+        }
       }
     }
     if (base) panel(w,base,t,0,base/2,d/2-0.06-t/2)
@@ -349,8 +391,15 @@ export function createEntity(
     if (integrated) {
       const split=type==='fridge' ? Math.min(base+0.77,h*.45) : 0,
         rows=split ? [[base,split],[split,h]] : [[base,h]]
-      for (const [bottom,top] of rows)
-        panel(w-gap*2,top-bottom-gap*2,0.018,0,(bottom+top)/2,d/2-0.009)
+      for (const [i,[bottom,top]] of rows.entries()) {
+        const fascia=panel(w-gap*2,top-bottom-gap*2,0.018,0,(bottom+top)/2,d/2-0.009)
+        if (type === 'fridge') {
+          opening('door-' + (i + 1), e.name + (i ? ' · верхняя дверь' : ' · нижняя дверь'),
+            'rotation', 'y', -Math.PI / 2, [-w/2+gap, 0, d/2], [fascia])
+        } else {
+          opening('door', e.name, 'rotation', 'x', Math.PI / 2, [0, bottom+gap, d/2], [fascia])
+        }
+      }
       if (type==='fridge')
         for (let i=1;i<=4;i++) panel(bw-sheet*2,0.005,bodyDepth-0.025,0,base+(bodyTop-base)*i/5,-0.016,white)
       else {
@@ -369,15 +418,19 @@ export function createEntity(
       front=d/2-0.004
     // The microwave has a side control column and a turntable; the oven has a
     // full-width top control rail and horizontal cooking racks.
-    panel(w,windowBottom-base,0.008,0,(windowBottom+base)/2,front,dark)
+    const doorParts: Object3D[] = []
+    const bottomEdge = panel(w,windowBottom-base,0.008,0,(windowBottom+base)/2,front,dark)
+    // The public microwave's top and bottom strips span its fixed control column.
+    if (!microwave) doorParts.push(bottomEdge)
     if (microwave) panel(w,h-windowTop,0.008,0,(h+windowTop)/2,front,dark)
     else {
       panel(w,frame,0.008,0,h-frame/2,front,dark)
       const controlRail=panel(w,h-windowTop-frame,0.008,0,(h-frame+windowTop)/2,front-.01,dark)
       controlRail.userData.appliancePart='control-rail'
     }
-    panel(frame,windowTop-windowBottom,0.008,-w/2+frame/2,(windowTop+windowBottom)/2,front,dark)
-    panel(frame,windowTop-windowBottom,0.008,w/2-frame/2,(windowTop+windowBottom)/2,front,dark)
+    doorParts.push(panel(frame,windowTop-windowBottom,0.008,-w/2+frame/2,(windowTop+windowBottom)/2,front,dark))
+    const rightEdge = panel(frame,windowTop-windowBottom,0.008,w/2-frame/2,(windowTop+windowBottom)/2,front,dark)
+    if (!microwave) doorParts.push(rightEdge)
     if (microwave) {
       const controlRail=panel(controls,windowTop-windowBottom,.008,w/2-frame-controls/2,
         (windowTop+windowBottom)/2,front-.01,dark)
@@ -385,7 +438,7 @@ export function createEntity(
     }
     const glass=(materials.get('glass')??white).clone()
     glass.name='appliance-smoked-glass'; glass.color.set('#52615e'); glass.roughness=.12; glass.transmission=.55
-    panel(windowWidth,windowTop-windowBottom,.003,centerX,(windowTop+windowBottom)/2,d/2-.013,glass)
+    doorParts.push(panel(windowWidth,windowTop-windowBottom,.003,centerX,(windowTop+windowBottom)/2,d/2-.013,glass))
     if (microwave) {
       const controlX=w/2-frame-controls/2
       const display=panel(controls*.68,h*.10,.003,controlX,h*.76,d/2-.0085,glass)
@@ -397,9 +450,9 @@ export function createEntity(
       }
       const turntable=cylinder(Math.min(bw*.28,bodyDepth*.29),.006,0,base+.025,-.015,glass)
       turntable.userData.appliancePart='turntable'
-      panel(.012,(windowTop-windowBottom)*.6,.008,windowRight-.018,(windowTop+windowBottom)/2,d/2-.004,metal)
-      for (const sign of [-1,1]) panel(.012,.012,.0035,windowRight-.018,
-        (windowTop+windowBottom)/2+sign*(windowTop-windowBottom)*.27,d/2-.00975,metal)
+      doorParts.push(panel(.012,(windowTop-windowBottom)*.6,.008,windowRight-.018,(windowTop+windowBottom)/2,d/2-.004,metal))
+      for (const sign of [-1,1]) doorParts.push(panel(.012,.012,.0035,windowRight-.018,
+        (windowTop+windowBottom)/2+sign*(windowTop-windowBottom)*.27,d/2-.00975,metal))
     } else {
       for (const x of [-w*.32,w*.32]) {
         const knob=cylinder(.017,.008,x,h-.045,d/2-.006,metal)
@@ -408,12 +461,14 @@ export function createEntity(
       }
       const display=panel(w*.32,.025,.003,0,h-.045,d/2-.0085,glass)
       display.userData.appliancePart='display'
-      panel(windowWidth*.8,.014,.008,centerX,windowTop-.035,d/2-.004,metal)
-      for (const sign of [-1,1]) panel(.014,.014,.0035,centerX+sign*windowWidth*.37,
-        windowTop-.035,d/2-.00975,metal)
+      doorParts.push(panel(windowWidth*.8,.014,.008,centerX,windowTop-.035,d/2-.004,metal))
+      for (const sign of [-1,1]) doorParts.push(panel(.014,.014,.0035,centerX+sign*windowWidth*.37,
+        windowTop-.035,d/2-.00975,metal))
       for (const y of [base+h*.3,base+h*.52])
         for (let i=0;i<7;i++) panel(bw*.84,.004,.004,0,y,-bodyDepth*.36+i*bodyDepth*.72/6,metal)
     }
+    opening('door', e.name, 'rotation', microwave ? 'y' : 'x', (microwave ? -1 : 1) * Math.PI/2,
+      [microwave ? -w/2 : 0, base, d/2], doorParts)
   }
   function cabinetFront(W: number, H: number, x: number, y: number, thickness: number, face: number) {
     const relief = thickness * .32, front = face - relief / 2,
@@ -833,8 +888,14 @@ export function createEntity(
     box(W, t, mm(v.thickness), left + W / 2, bottom + H - t / 2, 0, material, aligned)
     if (e.kind === 'Door') {
       const hinge = new T.Group()
+      hinge.name = e.id + ':leaf'
       hinge.position.set(left + t, bottom, 0)
       hinge.rotation.y = deg(e.params?.doorAngle ?? 0)
+      const amount = deg(openDoorAngle(e))
+      hinge.userData.opening = {
+        id: hinge.name, label: doorLabel(e, a), kind: 'rotation', axis: 'y',
+        amount, initial: hinge.rotation.y / amount || 0,
+      } satisfies OpeningSpec
       aligned.add(hinge)
       box(W - 2 * t, H - t, 0.035, (W - 2 * t) / 2, (H - t) / 2, 0, material, hinge)
       box(0.1, 0.015, 0.06, W - 2 * t - 0.12, H * 0.46, 0.04, metal, hinge)
@@ -989,6 +1050,8 @@ export function createEntity(
       )
       ring.rotation.set(0, 0, 0)
       glass.rotation.set(0, 0, 0)
+      opening('door', e.name + ' · люк', 'rotation', 'y', -Math.PI / 2,
+        [-Math.min(w, h) * 0.29, h * 0.46, d / 2 - trim * 0.5], [ring, glass])
       box(w * 0.9, h * 0.08, trim, 0, h * 0.89, d / 2 - trim / 2, metal)
     } else if (e.params?.appliance === 'fridge') {
       box(w, 0.004, trim * 0.5, 0, h * 0.3, d / 2 - trim * 0.5, metal)

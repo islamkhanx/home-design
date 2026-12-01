@@ -1,9 +1,11 @@
 import * as T from 'three'
+import { absoluteColor, materialFromDefinition, surfaceScale } from './material-definition.ts'
+export { surfaceScale } from './material-definition.ts'
+import { textureUrl } from './texture-url.ts'
 import type { MaterialDef } from '../domain/schema.ts'
 const fract = (x: number) => x - Math.floor(x)
 const wrap = (x: number, period: number) => ((x % period) + period) % period
 const hash = (x: number, y: number) => fract(Math.sin(x * 127.1 + y * 311.7) * 43758.5453)
-const parquetRepeat = .08 * 8 * Math.SQRT2
 function noise(x: number, y: number) {
   const ix = Math.floor(x),
     iy = Math.floor(y),
@@ -18,19 +20,6 @@ function noise(x: number, y: number) {
     v,
   )
 }
-/** Repeat dimensions in metres; shared by FAST UVs and embedded GLB maps. */
-export function surfaceScale(def: MaterialDef): [number, number] {
-  if (def.tileSize) return [...def.tileSize]
-  if (def.surface === 'oak') return [0.6, 2.4]
-  if (def.surface === 'brick') return [0.52, 0.3]
-  if (def.surface === 'concrete' || def.surface === 'plaster') return [1, 1]
-  if (def.surface === 'cork') return [.24, .24]
-  if (def.surface === 'terrazzo') return [.48, .48]
-  if (def.surface === 'herringbone') return [parquetRepeat, parquetRepeat]
-  if (def.surface === 'glazed-tile') return [.4, .4]
-  if (def.surface === 'brushed-metal') return [.16, .8]
-  return [1.2, 0.6]
-}
 function periodicNoise(u: number, v: number, cells: number) {
   const x = u * cells, y = v * cells,
     ix = Math.floor(x), iy = Math.floor(y),
@@ -39,10 +28,6 @@ function periodicNoise(u: number, v: number, cells: number) {
     h = (a: number, b: number) => fract(Math.sin(((a % cells + cells) % cells) * 127.1 + ((b % cells + cells) % cells) * 311.7) * 43758.5453)
   return T.MathUtils.lerp(T.MathUtils.lerp(h(ix, iy), h(ix + 1, iy), sx), T.MathUtils.lerp(h(ix, iy + 1), h(ix + 1, iy + 1), sx), sy)
 }
-function absoluteColor(surface: MaterialDef['surface']) {
-  return surface === 'brick' || surface === 'terrazzo' || surface === 'glazed-tile'
-}
-
 /** Metric patterns keep grain and aggregate scale consistent across objects. */
 function patternedPixels(def: MaterialDef, scale: [number, number], size: number) {
   const surface = def.surface
@@ -213,7 +198,7 @@ function generateProceduralPixels(def: MaterialDef) {
     }
   return { colors, rough, normals, scale, size: n }
 }
-function patternKey(def: MaterialDef) {
+export function patternKey(def: MaterialDef) {
   return [def.surface, ...surfaceScale(def), absoluteColor(def.surface) ? def.color : ''].join(':')
 }
 const pixelCache = new Map<string, NonNullable<ReturnType<typeof generateProceduralPixels>>>()
@@ -260,25 +245,7 @@ export async function buildMaterials(
     result = new Map<string, T.MeshPhysicalMaterial>(),
     swatches = new Map<string, NonNullable<ReturnType<typeof procedural>>>()
   for (const d of defs) {
-    const material = new T.MeshPhysicalMaterial({
-      color: absoluteColor(d.surface) ? '#ffffff' : d.color,
-      roughness: d.roughness,
-      metalness: d.metalness,
-      transmission: d.transmission ?? 0,
-      ior: d.ior ?? 1.5,
-      thickness: 0.008,
-      side: T.DoubleSide,
-      emissive: d.emissive ?? '#000000',
-      emissiveIntensity: d.emissiveIntensity ?? 0,
-    })
-    material.name = d.id
-    material.userData = { materialId: d.id }
-    if (d.id === 'white') {
-      material.clearcoat = 0.3
-      material.clearcoatRoughness = 0.18
-    }
-    if (d.surface && d.surface !== 'plain')
-      material.userData.metersPerTile = surfaceScale(d)
+    const material = materialFromDefinition(d)
     // References with product textures need independent fallback maps. Other
     // room-scoped copies can share maps within this one canonical scene.
     const reuse = !d.texture && !d.normalTexture
@@ -294,7 +261,7 @@ export async function buildMaterials(
     }
     if (d.texture && loader) {
       try {
-        const photo = await loader.loadAsync(d.texture)
+        const photo = await loader.loadAsync(textureUrl(d.texture))
         photo.colorSpace = T.SRGBColorSpace
         // Match raw-image embedding in the browser-free GLB exporter.
         photo.flipY = false
@@ -313,7 +280,7 @@ export async function buildMaterials(
     }
     if (d.normalTexture && loader) {
       try {
-        const normal = await loader.loadAsync(d.normalTexture)
+        const normal = await loader.loadAsync(textureUrl(d.normalTexture))
         normal.wrapS = normal.wrapT = T.RepeatWrapping
         normal.repeat.set(...(d.repeat ?? [1, 1]))
         material.normalMap?.dispose()

@@ -9,25 +9,28 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import type { Apartment } from '../domain/schema.ts'
 import { pointInPolygon } from '../domain/math.ts'
 import {
-  buildCanonical,
   applyVisibility,
   disposeTree,
   geometryManifest,
 } from '../scene/canonical.ts'
+import { loadViewerPreset, repaintViewerPreset } from '../scene/viewer-presets.ts'
 import type { ViewMode } from '../scene/canonical.ts'
-import { makeCamera, presets, snapshotCamera, fitOrthographic } from '../scene/cameras.ts'
+import { makeCamera, presets, snapshotCamera, fitOrthographic, visibleBounds } from '../scene/cameras.ts'
 import { bindIndoorControls } from '../scene/indoor-controls.ts'
-import { prepareWalkthroughApartment, walkingSpace, safeWalkingStart } from '../scene/walking-space.ts'
-import { exteriorWindowIds, makeInteriorLighting, makeLighting, presentationLightSpecs, resolveLighting, updateEmitters } from '../scene/lighting.ts'
+import { createOpeningController, type OpeningInfo } from '../scene/openings.ts'
+import { bindOpeningInput, openingAt } from '../scene/opening-input.ts'
+import { walkingSpace, safeWalkingStart } from '../scene/walking-space.ts'
+import { exteriorWindowIds, invalidateCachedShadows, makeInteriorLighting, makeLighting, presentationLightSpecs, resolveLighting, updateEmitters } from '../scene/lighting.ts'
 import type { LightingControls, LightingPreset } from '../scene/lighting.ts'
 import { updateWindowAppearance } from '../scene/window-appearance.ts'
 import { makeAnnotations, makeElectricalAnnotations } from '../scene/annotations.ts'
 import { renderNotice, screenshotWithNotice } from '../scene/provenance.ts'
-import { exportScene } from '../scene/export.ts'
 import { createPresentation, makeMirrors, disposeMirrors } from '../scene/presentation.ts'
 const props = defineProps<{
   model: Apartment
-  layoutModel: Apartment
+  studyId: string
+  colorId: string
+  customModel: boolean
   mode: ViewMode
   room: string
   dimensions: boolean
@@ -36,15 +39,27 @@ const props = defineProps<{
   lighting: LightingPreset
   lightingControls?: LightingControls
 }>()
-const emit = defineEmits<{ ready: [source: Apartment]; busy: []; error: [message: string] }>()
+const emit = defineEmits<{
+  ready: [model: Apartment, studyId: string, colorId: string]
+  busy: []
+  error: [message: string]
+  openings: [state: { items: OpeningInfo[]; focusedId: string | null; blockedId?: string }]
+}>()
 const ctx = useTresContext(),
   target = ref<[number, number, number]>([0.9, 1, 1.2]),
   cameraKey = ref(0)
 type SceneSnapshot = {
-  source: Apartment
-  layout: Apartment
+  base: Apartment
+  studyId: string
+  colorId: string
+  custom: boolean
+  recipeId?: string
+  bounds?: ReturnType<typeof geometryManifest>
   model: Apartment
   root: T.Group
+  openings: ReturnType<typeof createOpeningController>
+  surfaces: T.Mesh[]
+  openingRooms: Map<string, Set<string>>
   space: ReturnType<typeof walkingSpace> | null
 }
 let active: SceneSnapshot | undefined,
@@ -55,35 +70,107 @@ let active: SceneSnapshot | undefined,
 let post: ReturnType<typeof createPresentation> | undefined
 let mirrors: T.Group | null = null
 let releaseIndoorControls: (() => void) | undefined
+let releaseOpeningInput: (() => void) | undefined
+const choices = new WeakMap<Apartment, Map<string, Record<string, boolean>>>()
+let aim: { x: number; y: number } | null = null
+let queuedPick = 0, lastMotionTime = 0
+let lastFocused: string | null = null, lastRoom: string | undefined
+const interactive = () => ['interior', 'dollhouse', 'free'].includes(props.mode)
+function openingRooms(model: Apartment) {
+  const rooms = new Map<string, Set<string>>()
+  for (const e of model.objects) {
+    const sides = new Set([e.roomId, ...(e.sharedWith ?? [])])
+    if (e.kind === 'Door' && e.attach) {
+      const wall = model.objects.find(o => o.id === e.attach!.wallId)
+      if (wall) for (const id of [wall.roomId, ...(wall.sharedWith ?? [])]) sides.add(id)
+    }
+    rooms.set(e.id, sides)
+  }
+  return rooms
+}
+function roomAtEye() {
+  if (props.mode !== 'interior' || !currentCamera || !active) return props.room
+  const { x, z } = currentCamera.position
+  return active.model.rooms.find(r => r.polygon && pointInPolygon([1000 * x, 1000 * z], r.polygon))?.id ?? props.room
+}
+function pick(point: typeof aim) {
+  if (!active || !currentCamera || !interactive() || building) return
+  const ndc = point ?? (props.mode === 'interior' ? { x: 0, y: 0 } : null)
+  if (ndc) return openingAt(currentCamera, active.surfaces, ndc, active.openings.fromObject)
+}
+function publishOpenings(force = false, blockedId?: string) {
+  const focusedId = pick(aim)?.id ?? null
+  const room = roomAtEye()
+  if (!force && focusedId === lastFocused && room === lastRoom) return
+  lastFocused = focusedId
+  lastRoom = room
+  const scene = active
+  const visibleOwners = new Set(scene?.root.children.filter(g => g.visible).map(g => g.userData.entityId))
+  const items = scene && interactive() ? scene.openings.openings
+    .filter(o => visibleOwners.has(o.entityId) && (o.id === focusedId || room === 'all' || scene.openingRooms.get(o.entityId)?.has(room)))
+    .map(o => ({ ...o })) : []
+  const canvas = (ctx.renderer.instance as T.WebGLRenderer).domElement
+  canvas.toggleAttribute('data-opening-target', !!focusedId && !!aim)
+  emit('openings', { items, focusedId, blockedId })
+}
+function queuePick() {
+  if (!queuedPick) queuedPick = requestAnimationFrame(() => {
+    queuedPick = 0
+    if (alive) publishOpenings()
+  })
+}
+function rememberOpenings(scene: SceneSnapshot) {
+  let studies = choices.get(scene.base)
+  if (!studies) choices.set(scene.base, studies = new Map())
+  studies.set(scene.studyId, scene.openings.overrides())
+}
+function toggleOpening(id: string) {
+  if (!active || building || !interactive()) return
+  const moving = active.openings.moving
+  const next = active.openings.toggle(id)
+  if (next === undefined) return
+  rememberOpenings(active)
+  if (!moving) lastMotionTime = performance.now()
+  publishOpenings(true)
+  ctx.renderer.invalidate()
+  return next
+}
+function advanceOpenings() {
+  if (!active?.openings.moving) return
+  const { openings, space } = active
+  const eye = currentCamera && [currentCamera.position.x, currentCamera.position.z]
+  const protectEye = space && eye && space.free(eye)
+  const now = performance.now()
+  let blockedId: string | undefined
+  openings.advance(Math.min(.1, (now - lastMotionTime) / 1000), space ? id => {
+    space.refreshMovables([id])
+    if (protectEye && !space.free(eye!)) { blockedId = id; return false }
+    return true
+  } : undefined)
+  lastMotionTime = now
+  // Refresh once at the settled pose, including when a blocked opening reverses course.
+  if (!openings.moving && lights) invalidateCachedShadows(lights)
+  if (blockedId) rememberOpenings(active)
+  publishOpenings(!!blockedId, blockedId)
+}
 const { render } = useLoop()
 const exteriorBackdrop = new T.Color('#111722')
-let dirty = true,
-  lastFrame = ''
-function renderFrame(force = false) {
+function renderFrame() {
   if (!currentCamera) return
   const renderer = ctx.renderer.instance as T.WebGLRenderer
   currentCamera.updateMatrixWorld()
-  const size = renderer.getSize(new T.Vector2())
-  const frame = [
-    ...currentCamera.matrixWorld.elements,
-    ...currentCamera.projectionMatrix.elements,
-    size.x,
-    size.y,
-    renderer.getPixelRatio(),
-  ].join(',')
-  if (!force && !dirty && frame === lastFrame) return
-  dirty = false
-  lastFrame = frame
   post ??= createPresentation(renderer, ctx.scene.value, currentCamera)
   post.render(currentCamera, !['interior', 'plan', 'ceiling'].includes(props.mode))
 }
 render((done) => {
   try {
+    advanceOpenings()
     renderFrame()
   } catch (e) {
     emit('error', String(e))
   }
   done()
+  if (active?.openings.moving) ctx.renderer.invalidate()
 })
 let generation = 0,
   building = false,
@@ -99,8 +186,10 @@ function remove(o: Object3D | null) {
     disposeTree(o)
   }
 }
-function visibility({ root, model }: SceneSnapshot) {
+function visibility({ root, model, surfaces }: SceneSnapshot) {
   applyVisibility(root, model, props.room, props.mode, props.cutaway, props.showCeilings)
+  surfaces.length = 0
+  root.traverseVisible(o => { if (o instanceof T.Mesh) surfaces.push(o) })
 }
 function refreshLighting() {
   if (!active) return
@@ -115,20 +204,25 @@ function refreshLighting() {
   lights = schedule ? makeInteriorLighting(schedule, model, props.room) : makeLighting(fixtures, props.lighting, props.mode === 'ceiling')
   ctx.scene.value.add(lights)
   ctx.scene.value.environmentIntensity = schedule ? 0 : props.lighting === 'evening' ? 0.12 : 0.5
-  dirty = true
   ctx.renderer.invalidate()
 }
-function presentation() {
-  dirty = true
-  if (!active) return
-  const { root, model } = active
-  visibility(active)
-  refreshLighting()
+function refreshAnnotations() {
   remove(annotations)
+  annotations = null
+  if (!active) return
+  const electrical = props.mode === 'electrical' || props.mode === 'plan'
+  if (!electrical && !props.dimensions) return
+  const { root, model } = active
   annotations = new T.Group()
-  if (props.mode === 'electrical' || props.mode === 'plan') annotations.add(makeElectricalAnnotations(model, props.room, root))
+  if (electrical) annotations.add(makeElectricalAnnotations(model, props.room, root))
   if (props.dimensions) annotations.add(makeAnnotations(model, props.room, root, null, props.mode === 'ceiling'))
-  if (annotations) ctx.scene.value.add(annotations)
+  ctx.scene.value.add(annotations)
+}
+function presentation() {
+  if (!active) return
+  const { model } = active
+  refreshLighting()
+  refreshAnnotations()
   disposeMirrors(mirrors)
   mirrors = ['plan', 'ceiling', 'electrical'].includes(props.mode)
     ? null
@@ -136,11 +230,19 @@ function presentation() {
   if (mirrors) ctx.scene.value.add(mirrors)
   ctx.renderer.invalidate()
 }
-function roomCamera({ root, model, space }: SceneSnapshot) {
-  const spec = fitOrthographic(presets(root)[props.mode], root, ctx.sizes.aspectRatio.value || 1.6)
-  // Reserve space for outer dimension labels and plan controls, not only meshes.
+function cameraSpec(scene: SceneSnapshot, aspect: number) {
+  const posed = Object.keys(scene.openings.snapshot()).length > 0
+  const bounds = visibleBounds(scene.root, posed ? undefined : scene.bounds)
+  const spec = fitOrthographic(presets(scene.root, undefined, bounds)[props.mode], scene.root, aspect, bounds)
+  // Reserve space for outer dimension labels and plan controls.
   if (props.mode === 'plan') spec.verticalSpan *= 1.25
-  const camera = makeCamera(spec, ctx.sizes.aspectRatio.value || 1.6)
+  return spec
+}
+function roomCamera(scene: SceneSnapshot) {
+  const { model, space } = scene
+  const aspect = ctx.sizes.aspectRatio.value || 1.6
+  const spec = cameraSpec(scene, aspect)
+  const camera = makeCamera(spec, aspect)
   if (space) {
     const polygon = model.rooms.find(r => r.id === props.room)?.polygon
     const point = safeWalkingStart(
@@ -155,7 +257,6 @@ function roomCamera({ root, model, space }: SceneSnapshot) {
   return { camera, target: spec.target as [number, number, number] }
 }
 function setRoomCamera(pose: ReturnType<typeof roomCamera>) {
-  dirty = true
   releaseIndoorControls?.()
   releaseIndoorControls = undefined
   if (currentCamera) ctx.camera.deregisterCamera(currentCamera)
@@ -169,7 +270,7 @@ function setRoomCamera(pose: ReturnType<typeof roomCamera>) {
     if (!alive || camera !== currentCamera || props.mode !== 'interior' || !(camera instanceof T.PerspectiveCamera)) return
     releaseIndoorControls = bindIndoorControls(camera,
       (ctx.renderer.instance as T.WebGLRenderer).domElement,
-      () => { dirty = true; ctx.renderer.invalidate() },
+      () => { ctx.renderer.invalidate(); queuePick() },
       point => active?.space?.free(point) ?? false)
   })
   ctx.renderer.invalidate()
@@ -178,34 +279,58 @@ function resetCamera() {
   if (active && Boolean(active.space) === (props.mode === 'interior'))
     setRoomCamera(roomCamera(active))
 }
-function sameScene(scene: SceneSnapshot, source: Apartment, inside: boolean) {
-  return scene.source === source && Boolean(scene.space) === inside
-}
 watch(
-  [() => props.model, () => props.layoutModel, () => props.mode === 'interior'],
-  async ([source, layout, inside]) => {
+  [() => props.model, () => props.studyId, () => props.colorId, () => props.mode === 'interior', () => props.customModel],
+  async ([base, studyId, colorId, inside, custom], _, onCleanup) => {
     const token = ++generation
-    if (active && sameScene(active, source, inside)) {
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    const samePose = (scene: SceneSnapshot) => scene.base === base && scene.studyId === studyId &&
+      scene.custom === custom && Boolean(scene.space) === inside
+    if (active && samePose(active) && active.colorId === colorId) {
       building = false
-      emit('ready', active.source)
+      emit('ready', active.model, active.studyId, active.colorId)
       return
     }
     building = true
     emit('busy')
     let built: T.Group | undefined
     try {
-      let next = previous
-      if (!next || !sameScene(next, source, inside)) {
-        const model = inside ? prepareWalkthroughApartment(source) : source
-        built = await buildCanonical(model)
-        if (token !== generation || !alive) return
-        next = { source, layout, model, root: built, space: inside ? walkingSpace(model, built) : null }
+      // Each color has compiled bindings on the same meshes; keep the camera, lights and collisions.
+      if (!custom && active && samePose(active)) {
+        active.model = repaintViewerPreset(active.root, colorId)
+        active.colorId = colorId
+        ctx.renderer.invalidate()
+        building = false
+        publishOpenings(true)
+        emit('ready', active.model, studyId, colorId)
+        return
       }
+      let next = previous
+      if (!next || !samePose(next) || (custom && next.colorId !== colorId)) {
+        const loaded = custom
+          ? await (await import('../scene/custom-viewer-scene.ts')).buildCustomViewerScene(base, studyId, colorId, inside)
+          : await loadViewerPreset(studyId, colorId, inside, controller.signal)
+        built = loaded.root
+        if (token !== generation || !alive) return
+        next = {
+          base, studyId, colorId, custom, recipeId: loaded.recipeId, bounds: loaded.bounds,
+          model: loaded.model, root: loaded.root, openings: createOpeningController(loaded.root),
+          surfaces: [], openingRooms: openingRooms(loaded.model),
+          space: inside ? walkingSpace(loaded.model, loaded.root, loaded.bounds) : null,
+        }
+      } else if (next.colorId !== colorId) {
+        next.model = repaintViewerPreset(next.root, colorId)
+        next.colorId = colorId
+      }
+      for (const [id, open] of Object.entries(choices.get(base)?.get(studyId) ?? {}))
+        next.openings.set(id, open, true)
+      next.space?.refreshMovables()
       visibility(next)
-      const walkingCamera = active?.space && next.space && currentCamera instanceof T.PerspectiveCamera
+      const walkingCamera = active?.base === next.base && active.space && next.space && currentCamera instanceof T.PerspectiveCamera
         ? currentCamera : null
       let eye: number[] | undefined
-      const sameLayout = currentCamera && active?.layout === next.layout && Boolean(active.space) === inside
+      const sameLayout = currentCamera && active?.base === next.base && Boolean(active.space) === inside
       const pose = walkingCamera || sameLayout ? null : roomCamera(next)
       if (walkingCamera && next.space) {
         const { x, z } = walkingCamera.position
@@ -229,13 +354,13 @@ watch(
       }
       presentation()
       if (pose) setRoomCamera(pose)
-      if (sameLayout) renderFrame(true)
       building = false
-      emit('ready', next.source)
+      publishOpenings(true)
+      emit('ready', next.model, next.studyId, next.colorId)
     } catch (e) {
       if (token !== generation || !alive) return
       building = false
-      if (active && Boolean(active.space) === inside) emit('ready', active.source)
+      if (active && Boolean(active.space) === inside) emit('ready', active.model, active.studyId, active.colorId)
       emit('error', String(e))
     } finally {
       if (built) disposeTree(built)
@@ -247,11 +372,22 @@ watch(
   [() => props.room, () => props.mode],
   () => {
     if (!active || Boolean(active.space) !== (props.mode === 'interior')) return
+    visibility(active)
     presentation()
     resetCamera()
+    publishOpenings(true)
   },
 )
-watch(() => [props.cutaway, props.showCeilings, props.dimensions], presentation)
+watch(() => [props.cutaway, props.showCeilings], () => {
+  if (active) visibility(active)
+  publishOpenings(true)
+  refreshAnnotations()
+  ctx.renderer.invalidate()
+})
+watch(() => props.dimensions, () => {
+  refreshAnnotations()
+  ctx.renderer.invalidate()
+})
 watch(() => [props.lighting, props.lightingControls], refreshLighting)
 watch(
   () => ctx.sizes.aspectRatio.value,
@@ -260,7 +396,7 @@ watch(
     if (currentCamera instanceof T.PerspectiveCamera) currentCamera.aspect = aspect
     else {
       const half = active
-        ? fitOrthographic(presets(active.root)[props.mode], active.root, aspect).verticalSpan / 2
+        ? cameraSpec(active, aspect).verticalSpan / 2
         : (currentCamera.top - currentCamera.bottom) / 2
       currentCamera.top = half
       currentCamera.bottom = -half
@@ -268,22 +404,29 @@ watch(
       currentCamera.right = half * aspect
     }
     currentCamera.updateProjectionMatrix()
+    ctx.renderer.invalidate()
   },
 )
 onMounted(() => {
   RectAreaLightUniformsLib.init()
   const r = ctx.renderer.instance as T.WebGLRenderer
+  releaseOpeningInput = bindOpeningInput(r.domElement, point => { aim = point; queuePick() }, point => {
+    const hit = pick(point)
+    if (hit) toggleOpening(hit.id)
+  })
   const pmrem = new T.PMREMGenerator(r),
     studio = new RoomEnvironment()
   env = pmrem.fromScene(studio, 0.04)
   ctx.scene.value.environment = env.texture
-  dirty = true
+  ctx.renderer.invalidate()
   studio.dispose()
   pmrem.dispose()
 })
 onBeforeUnmount(() => {
   alive = false
   releaseIndoorControls?.()
+  releaseOpeningInput?.()
+  cancelAnimationFrame(queuedPick)
   generation++
   for (const o of [active?.root ?? null, previous?.root ?? null, lights, annotations]) remove(o)
   if (currentCamera) ctx.camera.deregisterCamera(currentCamera)
@@ -297,6 +440,8 @@ async function exportCurrent() {
   if (!active || !currentCamera || building || Boolean(active.space) !== (props.mode === 'interior'))
     throw new Error('Scene is not ready')
   const { root, model } = active
+  const { room, lighting, mode, lightingControls } = props
+  const camera = snapshotCamera(currentCamera)
   const snapshot = root.clone(true)
   const materials = new Map<T.Material, T.Material>()
   const copyMaterial = (material: T.Material) => {
@@ -316,8 +461,9 @@ async function exportCurrent() {
       : copyMaterial(object.material)
   })
   try {
-    const schedule = props.lightingControls && resolveLighting(model, props.mode === 'interior' ? 'all' : props.room, props.lighting, props.lightingControls)
-    return await exportScene(snapshot, model, snapshotCamera(currentCamera), props.room, props.lighting, props.mode, schedule)
+    const schedule = lightingControls && resolveLighting(model, mode === 'interior' ? 'all' : room, lighting, lightingControls)
+    const { exportScene } = await import('../scene/export.ts')
+    return await exportScene(snapshot, model, camera, room, lighting, mode, schedule)
   } finally {
     materials.forEach(material => material.dispose())
   }
@@ -325,14 +471,17 @@ async function exportCurrent() {
 function screenshot() {
   if (!currentCamera) throw new Error('Camera is not ready')
   const r = ctx.renderer.instance as T.WebGLRenderer
-  renderFrame(true)
+  renderFrame()
   return screenshotWithNotice(r.domElement, renderNotice(active?.model ?? props.model, props.room))
 }
 defineExpose({
+  toggleOpening,
+  openingPose: () => active?.openings.snapshot() ?? {},
   exportCurrent,
   screenshot,
   resetCamera,
-  manifest: () => (active ? geometryManifest(active.root) : []),
+  manifest: () => active ? (active.bounds && !Object.keys(active.openings.snapshot()).length ? structuredClone(active.bounds) : geometryManifest(active.root)) : [],
+  recipeId: () => active?.recipeId,
   camera: () => (currentCamera ? snapshotCamera(currentCamera) : null),
   viewState: () => {
     const labels: string[] = []
@@ -356,6 +505,6 @@ defineExpose({
     :max-zoom="5"
     :max-polar-angle="['plan', 'ceiling'].includes(mode) ? Math.PI : Math.PI / 2 - 0.02"
     :enable-rotate="!['plan', 'ceiling'].includes(mode)"
-    @change="ctx.renderer.invalidate()"
+    @change="ctx.renderer.invalidate(); queuePick()"
   />
 </template>

@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises'
 import { finished } from 'node:stream/promises'
-import { exportHeadlessScene } from './export-headless.mjs'
+import { compileHeadlessScene, writeHeadlessShot } from './export-headless.mjs'
 import { loadLocalEnv, projectRoot, detectBlender, launchBlender, PRESETS } from './blender-runtime.mjs'
 import { parseApartment } from '../src/domain/schema.ts'
 import { prepareWalkthroughApartment } from '../src/scene/walking-space.ts'
@@ -118,12 +118,13 @@ export async function renderReview(options) {
     await writeFile(path.join(output, 'index.json.tmp'), JSON.stringify(index, null, 2))
     await rename(path.join(output, 'index.json.tmp'), path.join(output, 'index.json'))
   }
-  let active, interrupted = false
+  let active, compiled, sharedSceneFile, interrupted = false
   const cancel = () => { interrupted = true; active?.kill('SIGTERM') }
   process.once('SIGINT', cancel)
   process.once('SIGTERM', cancel)
   await saveIndex()
   try {
+    compiled = await compileHeadlessScene({ model: source, view: 'interior', lighting: 'day' })
     for (const [i, shot] of options.shots.entries()) {
       if (interrupted) throw new Error('Рендер остановлен пользователем.')
       const item = index.shots[i], shotStart = Date.now(), directory = path.join(output, shot.id)
@@ -136,7 +137,8 @@ export async function renderReview(options) {
         [room.interiorCamera.position[0], 1600, room.interiorCamera.position[2]],
         room.interiorCamera.target,
       )
-      const files = await exportHeadlessScene({ input: sourceFile, output: directory, view: 'interior', room: shot.room, lighting: 'day', camera: presentationCamera })
+      const files = await writeHeadlessShot(compiled, directory, shot.room, presentationCamera, undefined, sharedSceneFile)
+      sharedSceneFile ??= files.sceneFile
       const metadata = JSON.parse(await readFile(files.metadataFile, 'utf8'))
       if (metadata.sourceHash !== sourceHash) throw new Error('Изменилась исходная сцена при подготовке ракурса.')
       Object.assign(item, { status: 'rendering', sourceHash, camera: metadata.camera })
@@ -174,6 +176,7 @@ export async function renderReview(options) {
     await saveIndex()
     throw error
   } finally {
+    compiled?.dispose()
     process.removeListener('SIGINT', cancel)
     process.removeListener('SIGTERM', cancel)
   }

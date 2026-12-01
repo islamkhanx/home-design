@@ -4,6 +4,7 @@ import path from 'node:path'
 import { detectBlender, launchBlender, projectRoot, PRESETS } from './blender-runtime.mjs'
 import { tourService } from './tour-service.mjs'
 import { designService } from './design-service.mjs'
+import { createPresetRenderer } from './preset-render.mjs'
 import { validateBundle } from './render-bundle.mjs'
 export { validateBundle } from './render-bundle.mjs'
 // Service/storage injection keeps integration tests independent of real,
@@ -14,6 +15,10 @@ export function localRenderPlugin(env = process.env, {
   renderDirectory = path.join(projectRoot, '.renders'),
 } = {}) {
   const handleTour=createTourService()
+  const renderPreset = createPresetRenderer(
+    async (...args) => (await import('./compile-viewer-presets.mjs')).readPresetModel(...args),
+    async (...args) => (await import('./compile-viewer-presets.mjs')).readPresetScene(...args),
+  )
   const token = randomBytes(32).toString('hex'),
     jobs = new Map()
   let active = null
@@ -75,9 +80,9 @@ export function localRenderPlugin(env = process.env, {
                 return send(res, 413, { error: 'Scene exceeds 100 MB.' })
               chunks.push(chunk)
             }
-            const body = JSON.parse(Buffer.concat(chunks).toString()),
-              glb = Buffer.from(body.glb ?? '', 'base64')
-            validateBundle(glb, body.metadata)
+            const body = JSON.parse(Buffer.concat(chunks).toString())
+            const glb = body.capture ? null : Buffer.from(body.glb ?? '', 'base64')
+            if (glb) validateBundle(glb, body.metadata)
             const look = body.look ?? 'photoreal'
             if (!PRESETS[body.preset] || !['auto', 'cpu', 'gpu'].includes(body.device) || !['photoreal','review'].includes(look))
               return send(res, 400, { error: 'Invalid preset or device.' })
@@ -90,11 +95,14 @@ export function localRenderPlugin(env = process.env, {
             try {
               const dir = path.join(renderDirectory, id)
               await mkdir(dir, { recursive: true })
-              const sceneFile = path.join(dir, 'scene.glb'),
-                metadataFile = path.join(dir, 'scene.metadata.json'),
-                output = path.join(dir, 'render.png')
-              await writeFile(sceneFile, glb)
-              await writeFile(metadataFile, JSON.stringify(body.metadata, null, 2))
+              const output = path.join(dir, 'render.png')
+              const { sceneFile, metadataFile } = glb
+                ? { sceneFile: path.join(dir, 'scene.glb'), metadataFile: path.join(dir, 'scene.metadata.json') }
+                : await renderPreset(body.capture, dir)
+              if (glb) {
+                await writeFile(sceneFile, glb)
+                await writeFile(metadataFile, JSON.stringify(body.metadata, null, 2))
+              }
               const job = { id, status: 'running', phase: 'starting', progress: 0, log: '', output, startedAt: Date.now(), preset: body.preset, look }
               jobs.set(id, job)
               launchBlender(

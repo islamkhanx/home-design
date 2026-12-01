@@ -12,6 +12,7 @@
     "prebuild": "npm run textures:fetch -- --optional",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1",
+    "presets:compile": "node --experimental-strip-types scripts/compile-viewer-presets.mjs",
     "pretest": "npm run textures:fetch -- --optional",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "test:core": "node --experimental-strip-types --test tests/math.test.ts tests/schema.test.ts tests/runner.test.ts tests/kitchen.test.ts",

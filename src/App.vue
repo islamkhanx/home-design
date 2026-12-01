@@ -1,35 +1,37 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, shallowRef, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { TresCanvas } from '@tresjs/core'
 import { ACESFilmicToneMapping, PCFShadowMap, PCFSoftShadowMap } from 'three'
 import SceneBridge from './components/SceneBridge.vue'
-import DocumentWorkspace from './components/DocumentWorkspace.vue'
-import VideoTour from './components/VideoTour.vue'
 import PhotorealPanel from './components/PhotorealPanel.vue'
-import DesignImages from './components/DesignImages.vue'
 import LiveDesignPicker from './components/LiveDesignPicker.vue'
 import LightingPanel from './components/LightingPanel.vue'
+import OpeningPanel from './components/OpeningPanel.vue'
 import './documentation.css'
 import seed from './data/apartment.json'
 import { parseApartment } from './domain/schema.ts'
 import type { Apartment } from './domain/schema.ts'
 import type { ViewMode } from './scene/canonical.ts'
+import type { OpeningInfo } from './scene/openings.ts'
 import { roomSelectionView } from './scene/cameras.ts'
 import type { LightingControls, LightingPreset } from './scene/lighting.ts'
 import { renderNotice } from './scene/provenance.ts'
 import { polygonArea } from './domain/math.ts'
-import { base64 } from './scene/export.ts'
+import { textureUrl } from './scene/texture-url.ts'
 import { roomElectricalPoints } from './domain/electrical.ts'
 import { planEntities } from './domain/drawings.ts'
 import { wallMaterialForRoom } from './domain/wall-finishes.ts'
-import { applyDesignStudy, DESIGN_VARIANTS, FEATURED_DESIGN_STUDIES } from './domain/design-variants.ts'
-import { applyKitchenLivingWallColor, isKitchenLiving, kitchenLivingWallColors } from './domain/kitchen-living-wall-colors.ts'
+import { DESIGN_VARIANTS, FEATURED_DESIGN_STUDIES } from './domain/design-variants.ts'
+import { isKitchenLiving, kitchenLivingDefaultWallColor, kitchenLivingWallColors } from './domain/kitchen-living-wall-colors.ts'
+const DocumentWorkspace = defineAsyncComponent(() => import('./components/DocumentWorkspace.vue'))
+const VideoTour = defineAsyncComponent(() => import('./components/VideoTour.vue'))
+const DesignImages = defineAsyncComponent(() => import('./components/DesignImages.vue'))
 const query = new URLSearchParams(location.search)
 const exportMode = query.has('export')
 const section = ref(query.has('design') ? 'design' : query.has('tour') ? 'tour' : query.has('documents') ? 'documents' : 'viewer')
 // A presentation, not an editor: the source JSON is the only saved design.
 const model = shallowRef(parseApartment(seed))
-const studyModels = new Map<string, Apartment>()
+const customModel = ref(false)
 const studyChoices = [
   ...DESIGN_VARIANTS.filter(variant => variant.id === 'current'),
   ...FEATURED_DESIGN_STUDIES.flatMap(id => DESIGN_VARIANTS.filter(variant => variant.id === id)),
@@ -38,35 +40,23 @@ const studyChoices = [
 ]
 const requestedStudy = ref('current')
 const activeStudy = ref('current')
-const studyModel = computed(() => studyModels.get(requestedStudy.value) ?? model.value)
 const requestedWallColor = ref('current')
 const activeWallColor = ref('current')
-const wallColorModels = new Map<string, { source: Apartment; studyId: string; colorId: string }>()
-const previewModel = computed(() => {
-  const base = studyModel.value
-  const choice = kitchenLivingWallColors.find(color => color.id === requestedWallColor.value)
-  if (!choice) return base
-  const studyId = requestedStudy.value
-  const key = `${studyId}:${choice.id}`
-  let preview = wallColorModels.get(key)
-  if (!preview) {
-    preview = { source: applyKitchenLivingWallColor(base, choice), studyId, colorId: choice.id }
-    wallColorModels.set(key, preview)
-  }
-  return preview.source
-})
 const shownModel = shallowRef(model.value)
 const activeConcept = computed(() => activeStudy.value === 'current' ? undefined : studyChoices.find(variant => variant.id === activeStudy.value))
 const studySwitching = computed(() => requestedStudy.value !== activeStudy.value)
 const wallColorSwitching = computed(() => requestedWallColor.value !== activeWallColor.value)
 const activeWallColorName = computed(() => kitchenLivingWallColors.find(color => color.id === activeWallColor.value)?.name)
 const wallColorSwatch = computed(() => kitchenLivingWallColors.find(color => color.id === requestedWallColor.value)?.color)
-const walkingEntry = !exportMode && query.has('walk')
-  ? model.value.rooms.find(candidate => candidate.id === 'living' && candidate.polygon)?.id
+const requestedRoom = query.get('walk')
+const walkingEntry = !exportMode && requestedRoom !== null
+  ? (model.value.rooms.find(candidate => candidate.id === requestedRoom && candidate.polygon)
+    ?? model.value.rooms.find(candidate => candidate.id === 'living' && candidate.polygon))?.id
   : undefined
 const room = ref(walkingEntry ?? 'all'),
   mode = ref<ViewMode>(walkingEntry ? 'interior' : 'dollhouse'),
   lighting = ref<LightingPreset>(walkingEntry && query.get('light') === 'evening' ? 'evening' : 'day')
+const canPreviewWallColor = computed(() => mode.value === 'interior' || room.value === 'all' || isKitchenLiving(room.value))
 const selectedFinishes = computed(() => isKitchenLiving(room.value) && !activeConcept.value)
 const lightingControls = shallowRef<LightingControls>({ windows: lighting.value === 'day', sources: {} })
 function resetLighting() {
@@ -92,19 +82,14 @@ watch(mode, value => { if (value === 'plan') dimensions.value = true })
 const dimensionItems = computed(() => planEntities(shownModel.value, room.value))
 const cutaway = ref(false), showCeilings = ref(false)
 const bridge = ref<InstanceType<typeof SceneBridge> | null>(null)
+const openingState = shallowRef<{ items: readonly OpeningInfo[]; focusedId: string | null; blockedId?: string }>({ items: [], focusedId: null })
 const photoMode = ref(false)
 const photo = ref<{ url: string; title: string } | null>(null)
 function selectStudy(id: string) {
   if (!studyChoices.some(variant => variant.id === id)) return
-  try {
-    if (id !== 'current' && !studyModels.has(id))
-      studyModels.set(id, applyDesignStudy(model.value, id))
-    error.value = ''
-    requestedStudy.value = id
-    if (mode.value === 'interior') viewport.value?.querySelector('canvas')?.focus({ preventScroll: true })
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : String(failure)
-  }
+  error.value = ''
+  requestedStudy.value = id
+  if (mode.value === 'interior') viewport.value?.querySelector('canvas')?.focus({ preventScroll: true })
 }
 function cycleStudy(step: number) {
   const index = studyChoices.findIndex(variant => variant.id === requestedStudy.value)
@@ -122,14 +107,20 @@ function studyShortcut(event: KeyboardEvent) {
   event.preventDefault()
   cycleStudy(event.code === 'BracketRight' ? 1 : -1)
 }
-function sceneReady(source: Apartment) {
+function sceneReady(source: Apartment, studyId: string, colorId: string) {
   shownModel.value = source
-  const painted = [...wallColorModels.values()].find(candidate => candidate.source === source)
-  activeStudy.value = painted?.studyId ?? [...studyModels].find(([, candidate]) => candidate === source)?.[0] ?? 'current'
-  requestedStudy.value = activeStudy.value
-  activeWallColor.value = painted?.colorId ?? 'current'
-  requestedWallColor.value = activeWallColor.value
+  activeStudy.value = requestedStudy.value = studyId
+  activeWallColor.value = requestedWallColor.value = colorId
   ready.value = true
+}
+function capturePhotoPreset() {
+  const camera = bridge.value?.camera()
+  const recipeId = bridge.value?.recipeId()
+  if (!recipeId || !camera || !ready.value || mode.value !== 'interior') throw new Error('Выберите готовый ракурс изнутри комнаты.')
+  return {
+    recipeId, studyId: activeStudy.value, colorId: activeWallColor.value, room: room.value,
+    camera, lighting: lighting.value, controls: structuredClone(lightingControls.value), openings: bridge.value?.openingPose(),
+  }
 }
 async function exportPhotoScene() {
   if (!bridge.value || !ready.value || mode.value !== 'interior') throw new Error('Выберите готовый ракурс изнутри комнаты.')
@@ -156,12 +147,19 @@ const kitchenFacade = computed(() => {
   const cabinet = shownModel.value.objects.find(o => o.roomId === 'kitchen' && o.kind === 'KitchenCabinet')
   return shownModel.value.materials.find(material => material.id === cabinet?.material)
 })
+const colorPreview = computed(() => canPreviewWallColor.value && !!activeWallColorName.value &&
+  (activeStudy.value !== 'current' || activeWallColor.value !== kitchenLivingDefaultWallColor.id))
 const notice = computed(() => renderNotice(shownModel.value, room.value))
 const completeGeometry = computed(() => model.value.rooms.every((r) => r.polygon))
 const roomTitle = computed(
   () =>
     currentRoom.value?.name ?? (completeGeometry.value ? 'Вся квартира' : 'Доступная часть модели'),
 )
+const photoRoomTitle = computed(() => [
+  roomTitle.value,
+  room.value !== 'bathroom' ? activeConcept.value?.label : undefined,
+  canPreviewWallColor.value ? activeWallColorName.value : undefined,
+].filter(Boolean).join(' · '))
 const area = computed(() => currentRoom.value?.documentedArea ?? model.value.documentedArea)
 const modelArea = computed(() =>
   currentRoom.value?.polygon ? (polygonArea(currentRoom.value.polygon) / 1e6).toFixed(2) : null,
@@ -266,9 +264,22 @@ const lightNote = computed(() => mode.value === 'interior'
   : lights.find((l) => l[0] === lighting.value)?.[2])
 async function setView(view: ViewMode) {
   photoMode.value = false
+  if (mode.value === view) bridge.value?.resetCamera()
   mode.value = view
   await nextTick()
-  bridge.value?.resetCamera()
+}
+async function waitForScene() {
+  await nextTick()
+  if (error.value) throw new Error(error.value)
+  if (ready.value) return
+  await new Promise<void>((resolve, reject) => {
+    const stop = watch([ready, error], ([done, issue]) => {
+      if (!done && !issue) return
+      stop()
+      if (issue) reject(new Error(issue))
+      else resolve()
+    })
+  })
 }
 onMounted(() => {
   // CLI automation exists only in the explicit export page; the public view has no mutation API.
@@ -281,24 +292,32 @@ onMounted(() => {
       return structuredClone(model.value)
     },
     setModel: async (a: Apartment) => {
-      studyModels.clear()
-      wallColorModels.clear()
+      const custom = parseApartment(a)
+      customModel.value = true
       requestedStudy.value = 'current'
       requestedWallColor.value = 'current'
-      model.value = parseApartment(a)
+      model.value = custom
       resetLighting()
       room.value = 'all'
+      mode.value = roomSelectionView(mode.value, 'all')
+      error.value = ''
       ready.value = false
-      await nextTick()
+      await waitForScene()
     },
-    setRoom,
+    setRoom: async (id: string) => {
+      await setRoom(id)
+      await waitForScene()
+    },
     setView: async (v: ViewMode) => {
       if (!['dollhouse', 'plan', 'interior', 'free', 'ceiling', 'electrical'].includes(v))
         throw new Error('Unknown view')
       await setView(v)
+      await waitForScene()
     },
     export: async () => {
+      await waitForScene()
       const b = await bridge.value!.exportCurrent()
+      const { base64 } = await import('./scene/export.ts')
       return { glb: base64(b.glb), metadata: b.metadata }
     },
     setLighting: async (value: LightingPreset) => {
@@ -352,6 +371,7 @@ onMounted(() => {
     <main v-if="section === 'viewer'" :class="{ 'is-walking': mode === 'interior' }">
       <section ref="viewport" class="viewport" :class="{ 'is-photo': photoMode }" :aria-label="`Трёхмерный вид: ${roomTitle}`" @keydown="studyShortcut">
         <TresCanvas
+          render-mode="on-demand"
           shadows
           :shadow-map-type="mode === 'interior' ? PCFShadowMap : PCFSoftShadowMap"
           :tone-mapping="ACESFilmicToneMapping"
@@ -363,8 +383,10 @@ onMounted(() => {
         >
           <SceneBridge
             ref="bridge"
-            :model="previewModel"
-            :layout-model="studyModel"
+            :model="model"
+            :study-id="requestedStudy"
+            :color-id="requestedWallColor"
+            :custom-model="customModel"
             :mode="mode"
             :room="room"
             :dimensions="dimensions"
@@ -372,6 +394,7 @@ onMounted(() => {
             :show-ceilings="showCeilings"
             :lighting="lighting"
             :lighting-controls="mode === 'interior' ? lightingControls : undefined"
+            @openings="openingState = $event"
             @ready="sceneReady"
             @busy="ready = false"
             @error="error = $event"
@@ -384,7 +407,7 @@ onMounted(() => {
         <LiveDesignPicker v-if="!photoMode && !exportMode" :choices="studyChoices" :featured="FEATURED_DESIGN_STUDIES" :selected="requestedStudy"
           :active="activeStudy" :switching="studySwitching" :walking="mode === 'interior'"
           @select="selectStudy" @cycle="cycleStudy" />
-        <label v-if="!photoMode && !exportMode && (mode === 'interior' || ['all', 'kitchen', 'living'].includes(room))" class="wall-color-picker">
+        <label v-if="!photoMode && !exportMode && canPreviewWallColor" class="wall-color-picker">
           <span class="wall-color-swatch" :style="{ backgroundColor: wallColorSwatch }" aria-hidden="true"></span>
           <span aria-hidden="true">Стены</span>
           <select aria-label="Цвет стен кухни и гостиной" :value="requestedWallColor"
@@ -413,7 +436,8 @@ onMounted(() => {
           <small>{{
             room === 'bathroom'
               ? 'Выбранная композиция · A3 / M1 / T1 / Д2'
-              : 'Авторская палитра · дуб / лён / шалфей'
+              : colorPreview ? activeWallColorName : selectedFinishes ? 'Отделка по проекту'
+              : room === 'all' ? 'План квартиры' : 'Эскиз интерьера'
           }}</small>
         </div>
         <div v-if="notice.length && !photoMode" class="generation-notice" role="note">
@@ -449,10 +473,14 @@ onMounted(() => {
         >
           ⛶
         </button>
-        <div v-if="!ready && !error && !studySwitching" class="loading" role="status">{{ wallColorSwitching ? 'Меняю цвет стен…' : 'Подготавливаю материалы…' }}</div>
+        <div v-if="!ready && !error && !studySwitching" class="loading" role="status">{{ wallColorSwitching ? 'Загружаю отделку стен…' : 'Загружаю сцену…' }}</div>
         <div v-if="error" role="alert" class="error">{{ error }}</div>
         <div v-show="!photoMode" class="view-caption">
-          <span>{{
+          <OpeningPanel v-if="ready && !exportMode && (mode === 'interior' || mode === 'free' || mode === 'dollhouse') && openingState.items.length"
+            :items="openingState.items" :focused-id="openingState.focusedId" :blocked-id="openingState.blockedId"
+            :rooms="shownModel.rooms" :walking="mode === 'interior'"
+            @toggle="bridge?.toggleOpening($event)" />
+          <span v-else>{{
             mode === 'plan'
               ? 'Пропорции и расположение'
               : mode === 'interior'
@@ -487,13 +515,13 @@ onMounted(() => {
           </button>
         </div>
         <p class="light-note">{{ lightNote }}</p>
-        <PhotorealPanel :ready="ready" :interior="mode === 'interior'" :room-title="[roomTitle, activeConcept?.label, activeWallColorName].filter(Boolean).join(' · ')"
-          :export-scene="exportPhotoScene" @enter="enterPhotoRoom" @result="showPhoto" />
+        <PhotorealPanel :ready="ready" :interior="mode === 'interior'" :room-title="photoRoomTitle"
+          :capture="capturePhotoPreset" :export-scene="customModel ? exportPhotoScene : undefined" @enter="enterPhotoRoom" @result="showPhoto" />
         <div v-if="mode === 'ceiling'" class="design-status">
           <b>Потолок · вид снизу</b>
           <p>
-            Белый матовый потолок, условная отметка 2850 мм. Светильники показаны на своём месте.
-            Тип потолка и закладные — предложение.
+            {{ room === 'bathroom' || selectedFinishes ? 'Выбран белый матовый натяжной потолок.' : 'Потолок показан по модели.' }}
+            Чистовую отметку и закладные для оборудования проверить по обмеру.
           </p>
         </div>
         <div v-if="mode === 'electrical' || mode === 'plan'" class="design-status">
@@ -517,7 +545,7 @@ onMounted(() => {
         <div class="divider"></div>
         <p class="eyebrow">02 / ОТДЕЛКА</p>
         <div v-for="finish in wallFinishes" :key="finish.id" class="material-row">
-          <span class="swatch" :style="{ backgroundColor: finish.color, ...(finish.texture ? { backgroundImage: `url(${finish.texture})`, backgroundSize: 'cover' } : {}) }"></span>
+          <span class="swatch" :style="{ backgroundColor: finish.color, ...(finish.texture ? { backgroundImage: `url(${textureUrl(finish.texture)})`, backgroundSize: 'cover' } : {}) }"></span>
           <div>
             <b>{{ finish.name }}</b
             ><small>{{

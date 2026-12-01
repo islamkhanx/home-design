@@ -18,22 +18,26 @@ try {
       'Blender not found. Install it and set BLENDER_PATH in .env; geometry is not rendered by a cloud service.',
     )
   const out = get('--output') ?? path.join(projectRoot, 'exports', preset)
-  const files = args.includes('--reuse')
-    ? {
-        sceneFile: path.join(out, 'scene.glb'),
-        metadataFile: path.join(out, 'scene.metadata.json'),
-      }
-    : await (
-        args.includes('--headless')
-          ? (await import('./export-headless.mjs')).exportHeadlessScene
-          : exportBrowserScene
-      )({
-        input: get('--input'),
-        output: out,
-        view: get('--view') ?? 'dollhouse',
-        lighting: get('--lighting') ?? 'day',
-        room: get('--room') ?? 'all',
-      })
+  const study = get('--study'), color = get('--color')
+  const named = study !== undefined || color !== undefined
+  const input = get('--input')
+  const projectPreset = !input
+  if ((named && input) || (named && args.includes('--reuse')))
+    throw new Error('Choose a compiled design, an input file or a previously exported bundle.')
+  const frame = { output: out, view: get('--view') ?? 'dollhouse',
+    lighting: get('--lighting') ?? 'day', room: get('--room') ?? 'all' }
+  let files
+  if (args.includes('--reuse')) {
+    files = { sceneFile: path.join(out, 'scene.glb'), metadataFile: path.join(out, 'scene.metadata.json') }
+  } else if (projectPreset || args.includes('--headless')) {
+    const { exportHeadlessScene } = await import('./export-headless.mjs')
+    const snapshot = projectPreset
+      ? await (await import('./compile-viewer-presets.mjs')).readPresetScene(study ?? 'current', color ?? 'current', frame.view === 'interior')
+      : undefined
+    files = await exportHeadlessScene({ ...frame, snapshot, input })
+  } else {
+    files = await exportBrowserScene({ ...frame, input })
+  }
   await launchBlender({
     ...files,
     output: path.join(out, 'render.png'),

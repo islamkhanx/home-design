@@ -148,6 +148,22 @@ def active_window_lights(meta,photo):
     if photo and meta.get('lightingPreset')=='day':
         return photo_window_lights(meta.get('sourceApartment',{}))
     return []
+def apply_compiled_emitters(meta):
+    """The compiled preset carries full-power diffusers. Scale each material once per frame."""
+    levels=meta.get('emitterLevels')
+    if levels is None:return
+    adjusted=set()
+    for obj in bpy.context.scene.objects:
+        if obj.type!='MESH' or not obj.get('fixtureDiffuser'):continue
+        level=levels.get(obj.get('entityId'),0)
+        for slot in obj.material_slots:
+            material=slot.material
+            if not material or not material.use_nodes or material.as_pointer() in adjusted:continue
+            shader=next((node for node in material.node_tree.nodes if node.type=='BSDF_PRINCIPLED'),None)
+            if shader and 'Emission Strength' in shader.inputs:
+                shader.inputs['Emission Strength'].default_value*=level
+            adjusted.add(material.as_pointer())
+
 def enhance_photographic_materials(meta,bevel_samples=4):
     """Submillimetre shading detail only: no displacement or mesh modifiers."""
     definitions={d['id']:d for d in meta.get('sourceApartment',{}).get('materials',[])}
@@ -362,6 +378,7 @@ def main():
     if args.validate_only:
         print('GEOMETRY_VALIDATION '+json.dumps(result));return
     scene=bpy.context.scene;scene.render.engine='CYCLES'
+    apply_compiled_emitters(meta)
     bevel_samples=1 if args.preset=='draft' else 2 if args.preset=='preview' else 4
     enhanced=enhance_photographic_materials(meta,bevel_samples) if args.look=='photoreal' else []
     width,height,samples,threshold=PRESETS[args.preset]

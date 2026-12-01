@@ -135,6 +135,9 @@ main {
   font-size: 11px;
   gap: 15px;
 }
+.viewport canvas[data-opening-target]:not(:active) {
+  cursor: pointer !important;
+}
 .view-caption label {
   display: flex;
   align-items: center;

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { base64 } from '../scene/export.ts'
+import type { CameraSpec } from '../scene/cameras.ts'
+import type { LightingControls, LightingPreset } from '../scene/lighting.ts'
 
 const props = defineProps<{
   ready: boolean
   interior: boolean
   roomTitle: string
-  exportScene: () => Promise<{ glb: ArrayBuffer; metadata: unknown }>
+  capture: () => { studyId: string; colorId: string; recipeId: string; room: string; camera: CameraSpec; lighting: LightingPreset; controls: LightingControls }
+  exportScene?: () => Promise<{ glb: ArrayBuffer; metadata: unknown }>
 }>()
 const emit = defineEmits<{
   enter: []
@@ -88,7 +90,14 @@ async function start() {
   job.value = null
   captureTitle.value = props.roomTitle
   try {
-    const bundle = await props.exportScene()
+    let frame
+    if (props.exportScene) {
+      const bundle = await props.exportScene()
+      const { base64 } = await import('../scene/export.ts')
+      frame = { glb: base64(bundle.glb), metadata: bundle.metadata }
+    } else {
+      frame = { capture: props.capture() }
+    }
     // A server restart changes its request token even when the previous job was completed.
     const statusResponse = await fetch('/__local/status')
     if (!statusResponse.ok) throw new Error('Локальный сервер недоступен')
@@ -98,7 +107,7 @@ async function start() {
     const response = await fetch('/__local/render', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-render-token': token.value },
-      body: JSON.stringify({ glb: base64(bundle.glb), metadata: bundle.metadata,
+      body: JSON.stringify({ ...frame,
         preset: preset.value, device: device.value, look: 'photoreal' }),
     })
     const data = await response.json()
