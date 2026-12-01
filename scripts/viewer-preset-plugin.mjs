@@ -34,7 +34,7 @@ export function readPresetAsset(name) {
 function isCompilerInput(file) {
   const relative = path.relative(projectRoot, file).split(path.sep).join('/')
   return relative === 'package-lock.json' || relative.startsWith('src/data/') || relative.startsWith('src/domain/') ||
-    relative.startsWith('src/scene/') || relative.startsWith('public/textures/') ||
+    relative.startsWith('src/scene/') || relative.startsWith('public/textures/') || relative === 'src/review/home-profile.ts' ||
     ['compile-viewer-presets', 'pack-preset-scene', 'compile-preset-materials', 'rgba-png']
       .some(name => relative === `scripts/${name}.mjs`)
 }

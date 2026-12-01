@@ -34,7 +34,7 @@ async function atomicWrite(file, bytes) {
 async function inputFingerprint() {
   const sources = [
     'package-lock.json', 'scripts/compile-viewer-presets.mjs', 'scripts/pack-preset-scene.mjs',
-    'scripts/compile-preset-materials.mjs', 'scripts/rgba-png.mjs',
+    'scripts/compile-preset-materials.mjs', 'scripts/rgba-png.mjs', 'src/review/home-profile.ts',
   ]
   for (const dir of ['src/domain', 'src/scene', 'src/data', 'public/textures']) {
     const files = await readdir(path.join(projectRoot, dir), { recursive: true, withFileTypes: true })
